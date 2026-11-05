@@ -9,5 +9,5 @@
 
 # Follow-ups
 
-- (Resolved 2026-10-11) Development dependency audit was clean: after bumping `@earendil-works/pi-coding-agent` / `pi-tui` to 1.1.0, `@types/node` to 26.6.5, and `vitest` to 5.0.3, `npm audit --audit-level=moderate` reports 0 vulnerabilities (brace-expansion → 5.0.12, source-map-js → 1.2.2, protobufjs → 7.6.6 under Pi 1.1.0). The earlier `protobufjs@7.6.4` (GHSA-j3f2-48v5-ccww, upstream Pi issue #7005) is no longer in the tree. Re-run `npm audit --audit-level=moderate` on any future dependency or lockfile change.
+- (Resolved 2026-11-05) Dependency tree fully at latest and audit clean: after bumping `@earendil-works/pi-coding-agent` / `pi-tui` to 1.5.0, `@types/node` to 26.6.6, `vitest` to 5.1.0, and `unbash` 5 → 6 (API-compatible with this repo's usage), `npm audit --audit-level=moderate` reports 0 vulnerabilities. Pi 1.5.0 fixed the previous `minimatch@10.x` DoS (GHSA-g3hv-75wg-m249, now 11.0.3) and `undici@8.10.2` findings (GHSA-4qv8-2p9j-2685 et al., now 8.12.3). Re-run `npm audit --audit-level=moderate` on any future dependency or lockfile change.
 - Standing rule for dependency work: do not suppress the audit (`audit: false`), hand-edit `package-lock.json`, or patch `node_modules` as a workaround.
