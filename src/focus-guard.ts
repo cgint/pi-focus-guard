@@ -9,11 +9,14 @@ import {
   resolveAllowedDirs,
   formatResolvedList,
   requireNonEmptyDirs,
+  loadProjectSymlinkPolicy,
+  getEffectiveSymlinkPolicy,
   WriteGuardConfigError,
   type EffectivePolicy as WriteEffectivePolicy,
   type SessionOverride,
+  type SymlinkPolicy,
 } from "./write/config.js";
-import { canonicalizeTargetPath, isPathInside, realpathIfExists, resolveMaybeRelative } from "./write/path-utils.js";
+import { canonicalizeTargetPath, isPathInside, realpathIfExists, resolveMaybeRelative, lexicalTargetPath, lexicalAllowedDirs, SymlinkResolutionError } from "./write/path-utils.js";
 import { extractWriteTargets, isAlwaysSafe, type WriteFinding } from "./write/bash-detect.js";
 import {
   getEffectivePolicy as getDiscussEffectivePolicy,
@@ -74,6 +77,12 @@ function buildDenyReason(detail: string, allowedDirs: string[], source: string):
   );
 }
 
+function symlinkPolicyNote(p: SymlinkPolicy): string {
+  return p === "lexical"
+    ? "Symlink policy: lexical — in-tree symlinks are treated as transparent; a symlink may lead OUTSIDE the project (documented containment weakening)."
+    : "Symlink policy: resolve — writes through symlinks are checked at their real destination.";
+}
+
 export function isToolAllowedByDiscussPolicy(toolName: string, policy: DiscussEffectivePolicy): boolean {
   if (!policy.enforce) return true;
   if (policy.mode === "block") return false;
@@ -131,6 +140,11 @@ export default function focusGuard(pi: ExtensionAPI) {
 
   pi.registerFlag("write-guard-off", {
     description: "Start session with write guard disabled",
+    type: "boolean",
+  });
+
+  pi.registerFlag("write-guard-lexical", {
+    description: "Treat in-tree symlinks as transparent (symlinkPolicy=lexical; documented containment weakening)",
     type: "boolean",
   });
 
@@ -210,7 +224,9 @@ export default function focusGuard(pi: ExtensionAPI) {
       ctx.ui.setStatus?.(WRITE_STATUS_KEY, GUARD_SYMBOL_OFF);
       return;
     }
-    const resolved = await resolveAllowedDirs(policy.dirs, ctx.cwd);
+    const resolved = policy.symlinkPolicy === "lexical"
+      ? lexicalAllowedDirs(policy.dirs, ctx.cwd)
+      : await resolveAllowedDirs(policy.dirs, ctx.cwd);
     const cwdReal = await realpathIfExists(ctx.cwd);
     const isProjectOnly = resolved.length === 1 && resolved[0] === cwdReal;
     ctx.ui.setStatus?.(WRITE_STATUS_KEY, isProjectOnly ? GUARD_SYMBOL_PROJECT : GUARD_SYMBOL_RESTRICTED);
@@ -289,7 +305,7 @@ export default function focusGuard(pi: ExtensionAPI) {
           return;
         }
         const resolved = await resolveAllowedDirs(policy.dirs, ctx.cwd);
-        ctx.ui.notify(`Write guard enforcing (source: ${policy.source}).\nAllowed under:\n${formatResolvedList(resolved)}\n\nTreat denied writes as policy boundaries, not technical failures to route around.`, "info");
+        ctx.ui.notify(`Write guard enforcing (source: ${policy.source}).\n${symlinkPolicyNote(policy.symlinkPolicy)}\nAllowed under:\n${formatResolvedList(resolved)}\n\nTreat denied writes as policy boundaries, not technical failures to route around.`, "info");
         return;
       }
 
@@ -341,9 +357,10 @@ export default function focusGuard(pi: ExtensionAPI) {
           return;
         }
 
+        const inheritedSymlinkPolicy = activeWritePolicy?.symlinkPolicy ?? "resolve";
         try {
           writeSessionOverride = { mode: "allow", dirs: requireNonEmptyDirs(newDirs, "command") };
-          activeWritePolicy = { enforce: true, source: "session", dirs: writeSessionOverride.dirs };
+          activeWritePolicy = { enforce: true, source: "session", dirs: writeSessionOverride.dirs, symlinkPolicy: inheritedSymlinkPolicy };
         } catch (error) {
           if (await reportWriteGuardConfigError(error, ctx)) return;
           throw error;
@@ -364,9 +381,10 @@ export default function focusGuard(pi: ExtensionAPI) {
       }
 
       const dirs = parseDirsArgList(argsTrimmed);
+      const inheritedSymlinkPolicy = activeWritePolicy?.symlinkPolicy ?? "resolve";
       try {
         writeSessionOverride = { mode: "allow", dirs: requireNonEmptyDirs(dirs, "command") };
-        activeWritePolicy = { enforce: true, source: "session", dirs: writeSessionOverride.dirs };
+        activeWritePolicy = { enforce: true, source: "session", dirs: writeSessionOverride.dirs, symlinkPolicy: inheritedSymlinkPolicy };
       } catch (error) {
         if (await reportWriteGuardConfigError(error, ctx)) return;
         throw error;
@@ -388,8 +406,9 @@ export default function focusGuard(pi: ExtensionAPI) {
   pi.registerCommand("focus-write-guard-all", {
     description: "Disable write restrictions (same as /focus-write-guard all)",
     handler: async (_args, ctx) => {
+      const inheritedSymlinkPolicy = activeWritePolicy?.symlinkPolicy ?? "resolve";
       writeSessionOverride = { mode: "off" };
-      activeWritePolicy = { enforce: false, source: "session(off)", dirs: null };
+      activeWritePolicy = { enforce: false, source: "session(off)", dirs: null, symlinkPolicy: inheritedSymlinkPolicy };
       persistWriteOverride();
       await updateWriteStatus(ctx);
       if (ctx.hasUI) {
@@ -582,7 +601,7 @@ export default function focusGuard(pi: ExtensionAPI) {
     const writeOff = pi.getFlag("write-guard-off") || pi.getFlag("write-guard-all");
     if (writeOff) {
       writeSessionOverride = { mode: "off" };
-      activeWritePolicy = { enforce: false, source: "session(off)", dirs: null };
+      activeWritePolicy = { enforce: false, source: "session(off)", dirs: null, symlinkPolicy: "resolve" };
       persistWriteOverride();
       if (ctx.hasUI) {
         await pi.sendMessage(
@@ -660,7 +679,9 @@ export default function focusGuard(pi: ExtensionAPI) {
 
     updateDiscussStatus(ctx, activeDiscussMode.mode);
     try {
-      activeWritePolicy = await getWriteEffectivePolicy(pi.getFlag("write-guard"), writeSessionOverride, ctx.cwd);
+      const settingsPolicy = await loadProjectSymlinkPolicy(ctx.cwd);
+      const symlinkPolicy = getEffectiveSymlinkPolicy(Boolean(pi.getFlag("write-guard-lexical")), process.env.PI_WRITE_GUARD_SYMLINK_POLICY, settingsPolicy);
+      activeWritePolicy = await getWriteEffectivePolicy(pi.getFlag("write-guard"), writeSessionOverride, ctx.cwd, symlinkPolicy);
       await updateWriteStatus(ctx);
     } catch (error) {
       activeWritePolicy = null;
@@ -671,7 +692,7 @@ export default function focusGuard(pi: ExtensionAPI) {
       const resolved = await resolveAllowedDirs(activeWritePolicy.dirs, ctx.cwd);
       const list = formatResolvedList(resolved);
       await pi.sendMessage(
-        { customType: WRITE_PERSIST_TYPE, content: `Write guard set for this session.\nAllowed under:\n${list}\n\nTreat denied writes as policy boundaries, not technical failures to route around.`, display: true },
+        { customType: WRITE_PERSIST_TYPE, content: `Write guard set for this session.\n${symlinkPolicyNote(activeWritePolicy.symlinkPolicy)}\nAllowed under:\n${list}\n\nTreat denied writes as policy boundaries, not technical failures to route around.`, display: true },
         { triggerTurn: false },
       );
     }
@@ -747,16 +768,35 @@ export default function focusGuard(pi: ExtensionAPI) {
       }
 
       const absTarget = resolveMaybeRelative(targetPathRaw, ctx.cwd);
-      const canonicalTarget = await canonicalizeTargetPath(absTarget);
-      const resolvedAllowed = await resolveAllowedDirs(policy.dirs, ctx.cwd);
+      let canonicalTarget: string;
+      let resolvedAllowed: string[];
+      if (policy.symlinkPolicy === "lexical") {
+        canonicalTarget = lexicalTargetPath(absTarget);
+        resolvedAllowed = lexicalAllowedDirs(policy.dirs, ctx.cwd);
+      } else {
+        try {
+          canonicalTarget = await canonicalizeTargetPath(absTarget);
+        } catch (error) {
+          if (error instanceof SymlinkResolutionError) {
+            const reason = buildDenyReason(
+              `Write operation to '${targetPathRaw}' is outside the allowed directories.\nIt could not be resolved because a symlink chain could not be resolved (loop or unreadable link), so the write is denied.`,
+              await resolveAllowedDirs(policy.dirs, ctx.cwd),
+              policy.source,
+            );
+            return { block: true, reason };
+          }
+          throw error;
+        }
+        resolvedAllowed = await resolveAllowedDirs(policy.dirs, ctx.cwd);
+      }
       const ok = resolvedAllowed.some((dir) => isPathInside(canonicalTarget, dir));
       if (ok) return undefined;
 
-      const reason = buildDenyReason(
-        `Write operation to '${targetPathRaw}' is outside the allowed directories.`,
-        resolvedAllowed,
-        policy.source,
-      );
+      const detailLines = [`Write operation to '${targetPathRaw}' is outside the allowed directories.`];
+      if (policy.symlinkPolicy === "resolve" && canonicalTarget !== absTarget) {
+        detailLines.push(`It resolves via symlink to '${canonicalTarget}'.`);
+      }
+      const reason = buildDenyReason(detailLines.join("\n"), resolvedAllowed, policy.source);
       return { block: true, reason };
     }
 
@@ -783,7 +823,9 @@ export default function focusGuard(pi: ExtensionAPI) {
 
     if (findings.length === 0) return undefined;
 
-    const resolvedAllowed = await resolveAllowedDirs(policy.dirs, ctx.cwd);
+    const resolvedAllowed = policy.symlinkPolicy === "lexical"
+      ? lexicalAllowedDirs(policy.dirs, ctx.cwd)
+      : await resolveAllowedDirs(policy.dirs, ctx.cwd);
     const blocked: string[] = [];
     for (const finding of findings) {
       if (isAlwaysSafe(finding.path)) continue;
@@ -793,11 +835,28 @@ export default function focusGuard(pi: ExtensionAPI) {
       }
 
       const absTarget = resolveMaybeRelative(finding.path, ctx.cwd);
-      const canonicalTarget = await canonicalizeTargetPath(absTarget);
+      let canonicalTarget: string;
+      if (policy.symlinkPolicy === "lexical") {
+        canonicalTarget = lexicalTargetPath(absTarget);
+      } else {
+        try {
+          canonicalTarget = await canonicalizeTargetPath(absTarget);
+        } catch (error) {
+          if (error instanceof SymlinkResolutionError) {
+            const sourceLabel = finding.source === "redirect" ? "redirect" : `${finding.commandName} command`;
+            blocked.push(`${finding.path} (${sourceLabel}; symlink chain could not be resolved)`);
+            continue;
+          }
+          throw error;
+        }
+      }
       const allowed = resolvedAllowed.some((dir) => isPathInside(canonicalTarget, dir));
       if (!allowed) {
         const sourceLabel = finding.source === "redirect" ? "redirect" : `${finding.commandName} command`;
         blocked.push(`${finding.path} (${sourceLabel})`);
+        if (policy.symlinkPolicy === "resolve" && canonicalTarget !== absTarget) {
+          blocked.push(`    → resolves via symlink to '${canonicalTarget}'`);
+        }
       }
     }
 

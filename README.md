@@ -57,10 +57,15 @@ pi -e /path/to/pi-focus-guard
 ### 2. 🛡️ Write Guard — *Keep writes inside approved directories*
 * **The Problem:** The agent strays outside the task scope, editing config files, dependencies, or unrelated folders.
 * **The Solution:** Restricts all filesystem modifications (`write`, `edit`, and shell redirections/mutations in `bash`) to an approved allowlist. Denials explain the boundary so the agent asks rather than hacking around it.
+* **Symlink handling** (`symlinkPolicy`):
+  * `resolve` (default): writes through symlinks are checked at their **real destination** — a link pointing outside the allowlist is denied, including *dangling* links whose target does not exist yet (the write would land outside, so it is denied). Deny messages name the resolved target when it differs from the written path.
+  * `lexical`: the path *as written* is checked, so in-tree symlinks are transparent — a write through a link pointing outside the tree is allowed.
+  * ⚠️ *Deliberate tradeoff:* `lexical` **weakens containment** — an in-tree symlink may point anywhere (outside the project and the user's home), and writes through it are allowed. Choose it only for intentionally symlinked trees. The guard's activation and status output report which policy is active.
+  * Config surfaces (later overrides earlier): startup flag `--write-guard-lexical` > env var `PI_WRITE_GUARD_SYMLINK_POLICY=resolve|lexical` > `piWriteGuard.symlinkPolicy` in `.pi/settings.json`. Invalid values fail startup with a config error. The `/focus-write-guard` session command manages the allowlist only — the policy is fixed for the session.
 * **Quick Use:**
   * Commands: `/focus-write-guard src/auth,test/auth` · incremental: `/focus-write-guard +docs` / `-docs` · disable: `/focus-write-guard-all`
-  * Flags: `--write-guard src/auth,test/auth`, `--write-guard-all`
-  * Config: Define `allowedDirs` in `.pi/settings.json`
+  * Flags: `--write-guard src/auth,test/auth`, `--write-guard-all`, `--write-guard-lexical`
+  * Config: Define `allowedDirs` in `.pi/settings.json` · symlink policy via `piWriteGuard.symlinkPolicy`
 * 📖 *Full details:* [Write Guard in docs/features/write-guard.md](docs/features/write-guard.md)
 
 ---
@@ -106,7 +111,7 @@ The core interactive controls for each phase of pairing:
 | Guard Rail | Primary Command | Startup Flag | Footer Icon | Details |
 | :--- | :--- | :--- | :---: | :---: |
 | **💬 Discuss Mode** | `/focus-discuss read\|block\|off` *(or `-dr:`, `-db:`, `-do:`)* | `--dm-read`, `--dm-block` | `📖` `🔒` `✅` | [Spec](docs/features/discuss-mode.md) |
-| **🛡️ Write Guard** | `/focus-write-guard <dirs>` *(disable: `/focus-write-guard-all`)* | `--write-guard <dirs>` | `🛡️` `🔰` `✍️` | [Spec](docs/features/write-guard.md) |
+| **🛡️ Write Guard** | `/focus-write-guard <dirs>` *(disable: `/focus-write-guard-all`)* | `--write-guard <dirs>`, `--write-guard-lexical` | `🛡️` `🔰` `✍️` | [Spec](docs/features/write-guard.md) |
 | **🎯 Goal Loop** | `/focus-goal-start-submit <def>` | *(session-scoped)* | `🎯` | [Spec](docs/features/goal-loop.md) |
 | **🧭 Crazy-Find Guard**| `/focus-crazy-find-guard-off` | `--crazy-find-guard-off` | *(none)* | [Spec](docs/features/crazy-find-guard.md) |
 | **🚫 Commit Guard** | `/focus-commit-guard-on` / `-off` | `--commit-guard-on` | `🚫` `📝` | [Spec](docs/features/commit-guard.md) |

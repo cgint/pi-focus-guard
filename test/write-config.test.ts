@@ -1,5 +1,5 @@
 import { describe, expect, it, beforeEach, afterEach } from "vitest";
-import { getEffectivePolicy, parseFlagAllowedDirs, parseDirsArgList, parseIncrementalOps, applyIncrementalOps, loadProjectAllowedDirs, WriteGuardConfigError } from "../src/write/config.js";
+import { getEffectivePolicy, parseFlagAllowedDirs, parseDirsArgList, parseIncrementalOps, applyIncrementalOps, loadProjectAllowedDirs, loadProjectSymlinkPolicy, getEffectiveSymlinkPolicy, WriteGuardConfigError } from "../src/write/config.js";
 import { promises as fs } from "node:fs";
 import * as path from "node:path";
 
@@ -363,5 +363,147 @@ describe("write loadProjectAllowedDirs", () => {
 	it("returns null when .pi/settings.json does not exist", async () => {
 		const result = await loadProjectAllowedDirs(tmpDir);
 		expect(result).toBeNull();
+	});
+});
+
+describe("write loadProjectSymlinkPolicy", () => {
+	let tmpDir: string;
+
+	beforeEach(async () => {
+		tmpDir = await fs.mkdtemp(path.join("/tmp", "pi-focus-symlink-policy-test-"));
+	});
+
+	afterEach(async () => {
+		try {
+			await fs.rm(tmpDir, { recursive: true, force: true });
+		}
+		catch {
+			// ignore
+		}
+	});
+
+	async function writeSettings(obj: unknown): Promise<void> {
+		const settings = path.join(tmpDir, ".pi", "settings.json");
+		await fs.mkdir(path.dirname(settings), { recursive: true });
+		await fs.writeFile(settings, JSON.stringify(obj));
+	}
+
+	it("returns null when no settings file exists", async () => {
+		await expect(loadProjectSymlinkPolicy(tmpDir)).resolves.toBeNull();
+	});
+
+	it("returns null when settings present but piWriteGuard absent", async () => {
+		await writeSettings({ foo: "bar" });
+		await expect(loadProjectSymlinkPolicy(tmpDir)).resolves.toBeNull();
+	});
+
+	it("returns null when piWriteGuard present but no symlinkPolicy key", async () => {
+		await writeSettings({ piWriteGuard: { allowedDirs: ["./docs"] } });
+		await expect(loadProjectSymlinkPolicy(tmpDir)).resolves.toBeNull();
+	});
+
+	it("returns \"resolve\" when set", async () => {
+		await writeSettings({ piWriteGuard: { symlinkPolicy: "resolve" } });
+		await expect(loadProjectSymlinkPolicy(tmpDir)).resolves.toBe("resolve");
+	});
+
+	it("returns \"lexical\" when set", async () => {
+		await writeSettings({ piWriteGuard: { symlinkPolicy: "lexical" } });
+		await expect(loadProjectSymlinkPolicy(tmpDir)).resolves.toBe("lexical");
+	});
+
+	it("throws a configuration error including the invalid value", async () => {
+		await writeSettings({ piWriteGuard: { symlinkPolicy: "banana" } });
+		await expect(loadProjectSymlinkPolicy(tmpDir)).rejects.toThrow(WriteGuardConfigError);
+		await expect(loadProjectSymlinkPolicy(tmpDir)).rejects.toThrow("banana");
+	});
+
+	it("throws a configuration error for malformed settings JSON", async () => {
+		const settings = path.join(tmpDir, ".pi", "settings.json");
+		await fs.mkdir(path.dirname(settings), { recursive: true });
+		await fs.writeFile(settings, "{");
+		await expect(loadProjectSymlinkPolicy(tmpDir)).rejects.toThrow(WriteGuardConfigError);
+	});
+});
+
+describe("write getEffectiveSymlinkPolicy", () => {
+	it("flag true wins over env and settings", () => {
+		expect(getEffectiveSymlinkPolicy(true, "resolve", "resolve")).toBe("lexical");
+		expect(getEffectiveSymlinkPolicy(true, "lexical", "resolve")).toBe("lexical");
+	});
+
+	it("flag true wins even when env holds an invalid value (flag short-circuits)", () => {
+		expect(getEffectiveSymlinkPolicy(true, "bogus", null)).toBe("lexical");
+	});
+
+	it("env \"lexical\" wins over settings when flag falsy", () => {
+		expect(getEffectiveSymlinkPolicy(false, "lexical", "resolve")).toBe("lexical");
+	});
+
+	it("env \"resolve\" beats settings \"lexical\" when flag falsy", () => {
+		expect(getEffectiveSymlinkPolicy(false, "resolve", "lexical")).toBe("resolve");
+	});
+
+	it("settings value is used when flag falsy and env undefined", () => {
+		expect(getEffectiveSymlinkPolicy(false, undefined, "lexical")).toBe("lexical");
+		expect(getEffectiveSymlinkPolicy(undefined, undefined, "resolve")).toBe("resolve");
+	});
+
+	it("defaults to \"resolve\" when all sources absent", () => {
+		expect(getEffectiveSymlinkPolicy(undefined, undefined, null)).toBe("resolve");
+	});
+
+	it("throws a configuration error naming PI_WRITE_GUARD_SYMLINK_POLICY for an invalid env value", () => {
+		expect(() => getEffectiveSymlinkPolicy(false, "bogus", null)).toThrow(WriteGuardConfigError);
+		expect(() => getEffectiveSymlinkPolicy(undefined, "bogus", "lexical")).toThrow("PI_WRITE_GUARD_SYMLINK_POLICY");
+		expect(() => getEffectiveSymlinkPolicy(undefined, "bogus", null)).toThrow("bogus");
+	});
+});
+
+describe("write getEffectivePolicy - symlinkPolicy", () => {
+	const FAKE_CWD = "/fake-project";
+	let saved: string | undefined;
+
+	beforeEach(() => {
+		saved = saveEnv("PI_WRITE_GUARD_DIRS");
+		unsetEnv("PI_WRITE_GUARD_DIRS");
+	});
+
+	afterEach(() => {
+		if (saved === undefined) unsetEnv("PI_WRITE_GUARD_DIRS");
+		else setEnv("PI_WRITE_GUARD_DIRS", saved);
+	});
+
+	it("3-arg call defaults symlinkPolicy to \"resolve\" (flag source)", async () => {
+		const policy = await getEffectivePolicy("./docs", null, FAKE_CWD);
+		expect(policy.enforce).toBe(true);
+		expect(policy.source).toBe("flag");
+		expect(policy.symlinkPolicy).toBe("resolve");
+	});
+
+	it("4-arg \"lexical\" is carried into a flag-source policy", async () => {
+		const policy = await getEffectivePolicy("./docs", null, FAKE_CWD, "lexical");
+		expect(policy.source).toBe("flag");
+		expect(policy.symlinkPolicy).toBe("lexical");
+	});
+
+	it("4-arg \"lexical\" is carried into a session-allow policy", async () => {
+		const policy = await getEffectivePolicy(undefined, { mode: "allow", dirs: ["docs"] }, FAKE_CWD, "lexical");
+		expect(policy.enforce).toBe(true);
+		expect(policy.source).toBe("session");
+		expect(policy.symlinkPolicy).toBe("lexical");
+	});
+
+	it("4-arg \"resolve\" is carried into a session-allow policy", async () => {
+		const policy = await getEffectivePolicy(undefined, { mode: "allow", dirs: ["docs"] }, FAKE_CWD, "resolve");
+		expect(policy.source).toBe("session");
+		expect(policy.symlinkPolicy).toBe("resolve");
+	});
+
+	it("\"none\" policy still carries the active symlink policy", async () => {
+		const policy = await getEffectivePolicy(undefined, null, FAKE_CWD, "lexical");
+		expect(policy.enforce).toBe(false);
+		expect(policy.source).toBe("none");
+		expect(policy.symlinkPolicy).toBe("lexical");
 	});
 });

@@ -1099,3 +1099,194 @@ describe("write guard incremental edit (+/-)", () => {
     expect(denied).toEqual(expect.objectContaining({ block: true }));
   });
 });
+
+describe("write guard symlink policy", () => {
+  let pi: any;
+  let root: string;
+  let proj: string;
+  let outside: string;
+  let savedPolicyEnv: string | undefined;
+  let savedDirsEnv: string | undefined;
+
+  const SYMLINK_POLICY_ENV = "PI_WRITE_GUARD_SYMLINK_POLICY";
+  const DIRS_ENV = "PI_WRITE_GUARD_DIRS";
+
+  async function sessionStart(ctx = createCtx({ cwd: proj })) {
+    await pi._callbacks.session_start[0]({}, ctx);
+    return ctx;
+  }
+
+  async function activateResolveMode() {
+    await invoke(pi, "focus-discuss-off", "", createCtx({ hasUI: false }));
+    await invoke(pi, "focus-commit-guard-off", "", createCtx({ hasUI: false }));
+    pi._setFlag("write-guard", "./docs");
+    await sessionStart();
+  }
+
+  async function activateLexicalMode() {
+    await invoke(pi, "focus-discuss-off", "", createCtx({ hasUI: false }));
+    await invoke(pi, "focus-commit-guard-off", "", createCtx({ hasUI: false }));
+    pi._setFlag("write-guard", "./docs");
+    pi._setFlag("write-guard-lexical", true);
+    await sessionStart();
+  }
+
+  beforeEach(async () => {
+    pi = createPiMock();
+    focusGuard(pi);
+    savedPolicyEnv = process.env[SYMLINK_POLICY_ENV];
+    savedDirsEnv = process.env[DIRS_ENV];
+    delete process.env[SYMLINK_POLICY_ENV];
+    delete process.env[DIRS_ENV];
+    root = await fsPromises.mkdtemp(path.join(os.tmpdir(), "pi-focus-symlink-guard-test-"));
+    proj = path.join(root, "proj");
+    outside = path.join(root, "outside");
+    await fsPromises.mkdir(path.join(proj, "docs"), { recursive: true });
+    await fsPromises.mkdir(outside, { recursive: true });
+  });
+
+  afterEach(async () => {
+    if (savedPolicyEnv === undefined) delete process.env[SYMLINK_POLICY_ENV];
+    else process.env[SYMLINK_POLICY_ENV] = savedPolicyEnv;
+    if (savedDirsEnv === undefined) delete process.env[DIRS_ENV];
+    else process.env[DIRS_ENV] = savedDirsEnv;
+    await fsPromises.rm(root, { recursive: true, force: true });
+  });
+
+  it("resolve mode (default): blocks a write through an in-tree symlink pointing outside, with the resolved path in the reason", async () => {
+    await activateResolveMode();
+    await fsPromises.symlink(outside, path.join(proj, "docs", "link"));
+    const outsideReal = await fsPromises.realpath(outside);
+
+    const result = await pi._callbacks.tool_call[0](
+      { toolName: "write", input: { path: path.join(proj, "docs", "link", "f.txt"), content: "data" } },
+      createCtx({ cwd: proj }),
+    );
+
+    expect(result).toEqual(expect.objectContaining({ block: true }));
+    expect(result.reason).toContain("[WRITE DENIED — OUTSIDE APPROVED SCOPE]");
+    expect(result.reason).toContain("outside the allowed directories");
+    expect(result.reason).toContain(`It resolves via symlink to '${path.join(outsideReal, "f.txt")}'`);
+  });
+
+  it("resolve mode: blocks a write through a DANGLING in-tree symlink whose target lands outside (hole closed end-to-end)", async () => {
+    await activateResolveMode();
+    await fsPromises.symlink(path.join(outside, "nope"), path.join(proj, "docs", "dang"));
+    // target <outside>/nope/f.txt does not exist on disk
+
+    const result = await pi._callbacks.tool_call[0](
+      { toolName: "write", input: { path: path.join(proj, "docs", "dang", "f.txt"), content: "data" } },
+      createCtx({ cwd: proj }),
+    );
+
+    expect(result).toEqual(expect.objectContaining({ block: true }));
+    expect(result.reason).toContain("outside the allowed directories");
+    expect(result.reason).toContain(`It resolves via symlink to '${path.join(await fsPromises.realpath(outside), "nope", "f.txt")}'`);
+  });
+
+  it("resolve mode: allows a plain write inside the allowlist without symlinks (regression)", async () => {
+    await activateResolveMode();
+
+    const result = await pi._callbacks.tool_call[0](
+      { toolName: "write", input: { path: path.join(proj, "docs", "f.txt"), content: "data" } },
+      createCtx({ cwd: proj }),
+    );
+
+    expect(result).toBeUndefined();
+  });
+
+  it("lexical mode (flag): allows a write through an in-tree symlink pointing outside the tree", async () => {
+    await activateLexicalMode();
+    await fsPromises.symlink(outside, path.join(proj, "docs", "link"));
+
+    const result = await pi._callbacks.tool_call[0](
+      { toolName: "write", input: { path: path.join(proj, "docs", "link", "f.txt"), content: "data" } },
+      createCtx({ cwd: proj }),
+    );
+
+    expect(result).toBeUndefined();
+  });
+
+  it("lexical mode: still blocks a write to a lexically-outside path", async () => {
+    await activateLexicalMode();
+
+    const result = await pi._callbacks.tool_call[0](
+      { toolName: "write", input: { path: "/elsewhere/f.txt", content: "data" } },
+      createCtx({ cwd: proj }),
+    );
+
+    expect(result).toEqual(expect.objectContaining({ block: true }));
+    expect(result.reason).toContain("outside the allowed directories");
+  });
+
+  it("lexical mode: deny reason for a plain outside write does not mention symlink resolution", async () => {
+    await activateLexicalMode();
+
+    const result = await pi._callbacks.tool_call[0](
+      { toolName: "write", input: { path: "/elsewhere/f.txt", content: "data" } },
+      createCtx({ cwd: proj }),
+    );
+
+    expect(result).toEqual(expect.objectContaining({ block: true }));
+    expect(result.reason).not.toContain("resolves via symlink");
+  });
+
+  it("bash parity, resolve mode: redirect through an in-tree symlink pointing outside is blocked with the resolution sub-line", async () => {
+    await activateResolveMode();
+    await fsPromises.symlink(outside, path.join(proj, "docs", "linkdir"));
+    const outsideReal = await fsPromises.realpath(outside);
+
+    const result = await pi._callbacks.tool_call[0](
+      { toolName: "bash", input: { command: `echo hi > ${path.join(proj, "docs", "linkdir", "f.txt")}` } },
+      createCtx({ cwd: proj }),
+    );
+
+    expect(result).toEqual(expect.objectContaining({ block: true }));
+    expect(result.reason).toContain("[WRITE DENIED — OUTSIDE APPROVED SCOPE]");
+    expect(result.reason).toContain(`→ resolves via symlink to '${path.join(outsideReal, "f.txt")}'`);
+  });
+
+  it("bash parity, lexical mode: same redirect through the symlink is allowed", async () => {
+    await activateLexicalMode();
+    await fsPromises.symlink(outside, path.join(proj, "docs", "linkdir"));
+
+    const result = await pi._callbacks.tool_call[0](
+      { toolName: "bash", input: { command: `echo hi > ${path.join(proj, "docs", "linkdir", "f.txt")}` } },
+      createCtx({ cwd: proj }),
+    );
+
+    expect(result).toBeUndefined();
+  });
+
+  it("resolve mode: a symlink loop (a -> b -> a) inside the tree fails safe to a denial, not an unhandled throw", async () => {
+    await activateResolveMode();
+    const la = path.join(proj, "docs", "la");
+    const lb = path.join(proj, "docs", "lb");
+    await fsPromises.symlink("lb", la);
+    await fsPromises.symlink("la", lb);
+
+    const result = await pi._callbacks.tool_call[0](
+      { toolName: "write", input: { path: path.join(la, "f.txt"), content: "data" } },
+      createCtx({ cwd: proj }),
+    );
+
+    expect(result).toEqual(expect.objectContaining({ block: true }));
+    expect(result.reason).toContain("symlink chain could not be resolved");
+  });
+
+  it("env activation: PI_WRITE_GUARD_SYMLINK_POLICY=lexical + session_start yields lexical behavior", async () => {
+    process.env[SYMLINK_POLICY_ENV] = "lexical";
+    await invoke(pi, "focus-discuss-off", "", createCtx({ hasUI: false }));
+    await invoke(pi, "focus-commit-guard-off", "", createCtx({ hasUI: false }));
+    pi._setFlag("write-guard", "./docs");
+    await sessionStart();
+    await fsPromises.symlink(outside, path.join(proj, "docs", "link"));
+
+    const result = await pi._callbacks.tool_call[0](
+      { toolName: "write", input: { path: path.join(proj, "docs", "link", "f.txt"), content: "data" } },
+      createCtx({ cwd: proj }),
+    );
+
+    expect(result).toBeUndefined();
+  });
+});
